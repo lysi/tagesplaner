@@ -225,13 +225,18 @@ function dayCheck() {
 }
 
 // ---------------------------------------------------------------- UI-Zustand
-const ui = { tab: sessionStorage.getItem('tab') || 'today', weekOffset: 0, showDone: true, suppressClick: false };
+const savedTab = sessionStorage.getItem('tab');
+const ui = {
+  tab: savedTab === 'week' ? 'calendar' : (savedTab || 'today'),
+  calMode: 'month', monthOffset: 0, selDay: today(),
+  weekOffset: 0, showDone: true, suppressClick: false
+};
 let lastRenderDay = today();
 
 function render() {
   lastRenderDay = today();
   const v = $('#view');
-  v.innerHTML = ui.tab === 'week' ? renderWeek()
+  v.innerHTML = ui.tab === 'calendar' ? renderCalendar()
     : ui.tab === 'routines' ? renderRoutines()
     : ui.tab === 'more' ? renderMore()
     : renderToday();
@@ -240,7 +245,7 @@ function render() {
   if (ui.tab === 'more') updatePersistLabel();
 }
 
-// ---------------------------------------------------------------- Ansicht: Heute
+// ---------------------------------------------------------------- Bausteine
 function ring(n, total) {
   const r = 22, c = 2 * Math.PI * r, p = total ? n / total : 0;
   return `<div class="ring ${total && n === total ? 'full' : ''}"><svg viewBox="0 0 52 52">
@@ -274,6 +279,7 @@ function itemRow(i, date) {
       <div class="title">${i.priority === 'high' ? '<span class="flag">!</span>' : ''}${esc(i.title)}</div>
       ${meta.length ? `<div class="meta">${meta.join('')}</div>` : ''}
     </div>
+    ${cat ? `<i class="cat-bar" style="background:${esc(cat.color)}"></i>` : ''}
   </div>`;
 }
 const taskItem = t => ({ kind: 'task', t, id: t.id, title: t.title, time: t.time, priority: t.priority, cat: t.categoryId, done: !!t.done });
@@ -298,25 +304,11 @@ function backupDue() {
 }
 
 function banners() {
-  const out = [], k = today(), h = new Date().getHours();
+  const out = [], k = today();
   if (!isStandalone() && !S.meta.installHidden) {
     out.push(banner('', '📲 Als App installieren',
       'Tippe in Safari unten auf <b>Teilen</b> (□↑) und dann auf <b>Zum Home-Bildschirm</b>. Danach startet der Planer wie eine App – auch offline.',
       [['Verstanden', 'hide-install']]));
-  }
-  if (S.settings.morning && S.meta.morningDismissed !== k && h < 13) {
-    const items = itemsFor(k);
-    const tasks = items.filter(i => i.kind === 'task').length;
-    const routines = items.filter(i => i.kind === 'routine').length;
-    const next = items.find(i => !i.done && i.time && toMin(i.time) >= nowMinutes());
-    const carried = S.tasks.filter(t => t.date === k && t.carried && !t.done).length;
-    const soon = S.tasks.filter(t => !t.done && t.deadline && diffDays(k, t.deadline) <= 2).length;
-    const parts = [];
-    parts.push(items.length ? `Heute stehen <b>${tasks}</b> Aufgabe${tasks === 1 ? '' : 'n'} und <b>${routines}</b> Routine${routines === 1 ? '' : 'n'} an.` : 'Heute ist noch nichts geplant.');
-    if (next) parts.push(`Als Nächstes: <b>${next.time} ${esc(next.title)}</b>.`);
-    if (carried) parts.push(`${carried} von gestern übernommen.`);
-    if (soon) parts.push(`⚠️ ${soon} Frist${soon === 1 ? '' : 'en'} in den nächsten 2 Tagen.`);
-    out.push(banner('', h < 11 ? 'Guten Morgen! ☀️' : 'Hallo! 👋', parts.join(' '), [['Los geht’s', 'dismiss-morning']]));
   }
   if (reviewDue()) {
     const open = itemsFor(k).filter(i => !i.done).length;
@@ -333,38 +325,176 @@ function banners() {
   return out.join('');
 }
 
+function greeting() {
+  const h = new Date().getHours();
+  return h < 5 ? 'Gute Nacht' : h < 11 ? 'Guten Morgen' : h < 17 ? 'Hallo' : 'Guten Abend';
+}
+const shortDate = k => { const d = parseKey(k); return `${pad(d.getDate())}.${pad(d.getMonth() + 1)}.`; };
+
+// ---------------------------------------------------------------- Vorschläge
+const DEFAULT_QUICK = ['Einkaufen', 'Wäsche waschen', 'Aufräumen', 'Sport', 'E-Mails beantworten', 'Lernen', 'Rechnungen bezahlen'];
+function quickSuggestions() {
+  const k = today();
+  const openToday = new Set(itemsFor(k).filter(i => !i.done).map(i => i.title.toLowerCase()));
+  const freq = new Map();
+  for (const t of S.tasks) {
+    const n = t.title.trim(); if (!n || n.length > 28) continue;
+    freq.set(n, (freq.get(n) || 0) + 1);
+  }
+  const used = [...freq.entries()].filter(([n, c]) => c >= 2).sort((a, b) => b[1] - a[1]).map(([n]) => n);
+  const list = [];
+  for (const n of [...used, ...DEFAULT_QUICK]) {
+    if (list.length >= 6) break;
+    if (openToday.has(n.toLowerCase()) || list.some(x => x.toLowerCase() === n.toLowerCase())) continue;
+    list.push(n);
+  }
+  return list;
+}
+function smartHints() {
+  const k = today(), hints = [];
+  for (const t of S.tasks.filter(t => !t.done && t.deadline && t.deadline < k).slice(0, 2)) {
+    hints.push({ icon: '⚠️', tone: 'warn', title: `„${t.title}“ ist überfällig`, text: `Frist war ${fmtDay(t.deadline)} – heute erledigen?`, act: 'plan-today', id: t.id });
+  }
+  for (const t of S.tasks.filter(t => !t.done && t.deadline && !t.date && t.deadline >= k && diffDays(k, t.deadline) <= 3).slice(0, 2)) {
+    const d = diffDays(k, t.deadline);
+    hints.push({ icon: '⏳', tone: 'warn', title: `„${t.title}“ ${d === 0 ? 'ist heute fällig' : d === 1 ? 'ist morgen fällig' : `ist in ${d} Tagen fällig`}`, text: 'Für heute einplanen?', act: 'plan-today', id: t.id });
+  }
+  const stuck = S.tasks.find(t => !t.done && t.date === k && (t.carried || 0) >= 2);
+  if (stuck) hints.push({ icon: '🔁', title: `„${stuck.title}“ schon ${stuck.carried}× verschoben`, text: 'Heute anpacken, aufteilen oder löschen?', act: 'open-task', id: stuck.id });
+  const y = addDays(k, -1);
+  const missed = S.routines.find(r => activeOn(r, y) && !r.done[y] && y >= r.start);
+  if (missed) hints.push({ icon: '💪', title: `Gestern „${missed.title}“ verpasst`, text: 'Heute wieder einsteigen – du schaffst das!', act: 'open-routine', id: missed.id });
+  const tom = addDays(k, 1);
+  if (!itemsFor(tom).length) hints.push({ icon: '🗓️', title: 'Morgen ist noch frei', text: 'Plane schon etwas für morgen ein.', act: 'add-day', day: tom });
+  if (!S.routines.length) hints.push({ icon: '🔁', title: 'Lege deine erste Routine an', text: 'z. B. „Jeden Montag Müll rausbringen“', act: 'new-routine' });
+  const high = itemsFor(k).filter(i => !i.done && i.priority === 'high');
+  if (high.length && new Date().getHours() >= 15) hints.push({ icon: '❗', title: `${high.length} wichtige${high.length === 1 ? 's' : ''} Ding${high.length === 1 ? '' : 'e'} noch offen`, text: high.map(i => i.title).slice(0, 2).join(', '), act: 'noop' });
+  return hints.slice(0, 3);
+}
+function suggestionsCard() {
+  const hints = smartHints(), quick = quickSuggestions();
+  return `<div class="card">
+    <div class="card-h"><span class="card-title"><span class="ci">✨</span>Vorschläge</span></div>
+    ${hints.map(h => `<button class="hint-row ${h.tone || ''}" data-act="${h.act}" ${h.id ? `data-id="${h.id}"` : ''} ${h.day ? `data-day="${h.day}"` : ''}>
+      <span class="hi">${h.icon}</span><span class="ht"><b>${esc(h.title)}</b><small>${esc(h.text)}</small></span>${h.act !== 'noop' ? '<span class="chev">›</span>' : ''}</button>`).join('')}
+    <div class="label" style="margin:${hints.length ? '16px' : '0'} 2px 10px">Schnell für heute hinzufügen</div>
+    <div class="chips">${quick.map(q => `<button class="chip" data-act="qadd" data-v="${esc(q)}">+ ${esc(q)}</button>`).join('')}</div>
+  </div>`;
+}
+
+// ---------------------------------------------------------------- Ansicht: Heute
+function weekStrip() {
+  const t = today(), s = mondayOf(t);
+  let h = '';
+  for (let i = 0; i < 7; i++) {
+    const k = addDays(s, i), d = parseKey(k), items = itemsFor(k);
+    const open = items.filter(x => !x.done).length;
+    const all = items.length && !open;
+    h += `<button class="ws-cell ${k === t ? 'today' : ''} ${k < t ? 'past' : ''} ${items.length ? 'has' : ''}" data-act="goto-day" data-day="${k}">
+      <span>${WD_SHORT[i]}</span><b>${d.getDate()}</b><small>${all ? '✓' : items.length ? open : '·'}</small></button>`;
+  }
+  return `<div class="card"><div class="card-h"><span class="card-title"><span class="ci">📅</span>Diese Woche</span><button class="link" data-act="goto-day" data-day="${t}">Kalender ›</button></div>
+    <div class="week-strip">${h}</div></div>`;
+}
+
 function renderToday() {
   const k = today(), d = parseKey(k);
   const items = itemsFor(k);
   const open = items.filter(i => !i.done), done = items.filter(i => i.done);
-  let h = `<header class="top"><div><div class="eyebrow">${WD_LONG[isoWd(k) - 1]}</div><h1>${d.getDate()}. ${MONTHS[d.getMonth()]}</h1></div>${ring(done.length, items.length)}</header>`;
+  const high = open.filter(i => i.priority === 'high').length;
+  const next = open.find(i => i.time && toMin(i.time) >= nowMinutes()) || open.find(i => i.time);
+  const nd = S.tasks.filter(t => !t.done && t.deadline).sort((a, b) => a.deadline.localeCompare(b.deadline))[0];
+  let best = { s: 0, r: null };
+  for (const r of S.routines) { const s = streak(r); if (s > best.s) best = { s, r }; }
+  const pct = items.length ? Math.round(done.length / items.length * 100) : 0;
+
+  let h = `<header class="top"><div><div class="eyebrow">${WD_LONG[isoWd(k) - 1]}, ${d.getDate()}. ${MONTHS[d.getMonth()]}</div>
+    <h1>${greeting()} 👋</h1>
+    <p class="subline">${!items.length ? 'Heute ist noch nichts geplant.' : !open.length ? 'Alles erledigt – stark! 🎉' : next ? `Als Nächstes: <b>${next.time} · ${esc(next.title)}</b>` : `Noch <b>${open.length}</b> offen für heute.`}</p></div></header>`;
   h += banners();
-  if (!items.length) {
-    h += `<div class="empty"><div class="big-emoji">🌤️</div><b>Nichts geplant für heute</b>Tippe auf <b style="display:inline">+</b>, um etwas hinzuzufügen.</div>`;
-  } else if (!open.length) {
-    h += `<div class="empty"><div class="big-emoji">🎉</div><b>Alles erledigt!</b>Genieß den Rest des Tages.</div>`;
-  }
+  h += `<div class="stats">
+    <div class="stat-card hero"><div class="label">Offen heute</div><div class="num">${open.length}</div><div class="sub">${high ? `davon ${high} wichtig` : open.length ? 'Los geht’s!' : 'Feierabend 🎉'}</div></div>
+    <div class="stat-card"><div class="label">Fortschritt</div><div class="num">${done.length}<span class="of">/${items.length}</span></div><div class="bar"><i style="width:${pct}%"></i></div></div>
+    <button class="stat-card" ${nd ? `data-act="open-task" data-id="${nd.id}"` : 'data-act="quick"'}><div class="label">Nächste Frist</div><div class="num ${nd && nd.deadline <= k ? 'warn' : ''}">${nd ? shortDate(nd.deadline) : '–'}</div><div class="sub">${nd ? esc(nd.title) : 'Keine Fristen'}</div></button>
+    <button class="stat-card" ${best.r ? `data-act="open-routine" data-id="${best.r.id}"` : 'data-act="new-routine"'}><div class="label">Beste Serie</div><div class="num">🔥 ${best.s}</div><div class="sub">${best.r ? esc(best.r.title) : 'Routine anlegen ›'}</div></button>
+  </div>`;
+  h += weekStrip();
+
+  h += `<div class="sec-h"><h2 class="sec">Heute</h2><span>${open.length ? open.length + ' offen' : ''}</span></div>`;
+  if (!items.length) h += `<div class="empty card"><div class="big-emoji">🌤️</div><b>Nichts geplant für heute</b>Tippe auf <b style="display:inline">+</b> oder nimm einen Vorschlag unten.</div>`;
+  else if (!open.length) h += `<div class="empty card"><div class="big-emoji">🎉</div><b>Alles erledigt!</b>Genieß den Rest des Tages.</div>`;
   h += `<div class="list">${open.map(i => itemRow(i, k)).join('')}</div>`;
   const dl = deadlineTasks();
-  if (dl.length) h += `<h2 class="sec">Fristen</h2><div class="list">${dl.map(t => itemRow(taskItem(t), '')).join('')}</div>`;
+  if (dl.length) h += `<div class="sec-h"><h2 class="sec">Fristen</h2><span>${dl.length}</span></div><div class="list">${dl.map(t => itemRow(taskItem(t), '')).join('')}</div>`;
   if (done.length) {
     h += `<button class="done-toggle" data-act="toggle-done"><span>Erledigt (${done.length})</span><span>${ui.showDone ? '▾' : '▸'}</span></button>`;
     if (ui.showDone) h += `<div class="list">${done.map(i => itemRow(i, k)).join('')}</div>`;
   }
+  h += `<div class="sec-h"><h2 class="sec">Für dich</h2></div>` + suggestionsCard();
+  h += `<div class="actions">
+    <button class="action-row" data-act="quick"><span class="ai">+</span>Aufgabe planen<span class="chev">›</span></button>
+    <button class="action-row" data-act="new-routine"><span class="ai">↻</span>Routine anlegen<span class="chev">›</span></button>
+    <button class="action-row" data-act="review"><span class="ai">🌙</span>Abendrückblick<span class="chev">›</span></button>
+  </div>`;
   return h;
 }
 
-// ---------------------------------------------------------------- Ansicht: Woche
-function renderWeek() {
+// ---------------------------------------------------------------- Ansicht: Kalender
+function renderCalendar() {
+  let h = `<header class="top"><div><div class="eyebrow">Planung</div><h1>Kalender</h1></div>
+    <button class="pill-btn" data-act="cal-today">Heute</button></header>
+    <div class="seg">${[['month', 'Monat'], ['week', 'Woche']].map(([v, l]) => `<button class="${ui.calMode === v ? 'on' : ''}" data-act="calmode" data-v="${v}">${l}</button>`).join('')}</div>`;
+  return h + (ui.calMode === 'week' ? renderWeekBody() : renderMonth());
+}
+function monthStart(offset) { const d = parseKey(today()); return new Date(d.getFullYear(), d.getMonth() + offset, 1); }
+function renderMonth() {
+  const t = today(), first = monthStart(ui.monthOffset);
+  const y = first.getFullYear(), m = first.getMonth(), daysIn = new Date(y, m + 1, 0).getDate();
+  const lead = isoWd(key(first)) - 1;
+  let total = 0, doneN = 0, free = 0, cells = '';
+  for (let i = 0; i < lead; i++) cells += '<div class="cal-cell blank"></div>';
+  for (let d = 1; d <= daysIn; d++) {
+    const k = key(new Date(y, m, d)), items = itemsFor(k), n = items.length;
+    const open = items.filter(x => !x.done).length;
+    total += n; doneN += n - open; if (!n) free++;
+    const dl = S.tasks.some(x => !x.done && x.deadline === k);
+    const lvl = !n ? 0 : n <= 2 ? 1 : n <= 4 ? 2 : 3;
+    cells += `<button class="cal-cell lvl${lvl} ${k === t ? 'today' : ''} ${k === ui.selDay ? 'sel' : ''} ${k < t ? 'past' : ''} ${isoWd(k) >= 6 ? 'we' : ''}" data-act="selday" data-day="${k}">
+      <b>${d}</b>${n ? `<small>${open ? (k < t ? n : open) : '✓'}</small>` : ''}${dl ? '<i class="dl"></i>' : ''}</button>`;
+  }
+  const sel = ui.selDay, sd = parseKey(sel), selItems = itemsFor(sel);
+  const selDl = S.tasks.filter(x => !x.done && !x.date && x.deadline === sel);
+  const selOpen = selItems.filter(x => !x.done).length;
+  return `
+  <div class="stats three">
+    <div class="stat-card hero"><div class="label">Einträge</div><div class="num">${total}</div><div class="sub">im ${MONTHS_SHORT[m]}</div></div>
+    <div class="stat-card"><div class="label">Erledigt</div><div class="num">${doneN}</div><div class="sub">${total ? Math.round(doneN / total * 100) : 0} %</div></div>
+    <div class="stat-card"><div class="label">Freie Tage</div><div class="num">${free}</div><div class="sub">von ${daysIn}</div></div>
+  </div>
+  <div class="card">
+    <div class="card-h"><span class="card-title"><span class="ci">📅</span>Kalender</span><span class="muted small">Tag antippen zum Ansehen</span></div>
+    <div class="mnav"><button class="navbtn" data-act="month-prev" aria-label="Vorheriger Monat">‹</button><b>${MONTHS[m]} ${y}</b><button class="navbtn" data-act="month-next" aria-label="Nächster Monat">›</button></div>
+    <div class="cal-grid">${WD_SHORT.map((w, i) => `<div class="cal-wd ${i >= 5 ? 'we' : ''}">${w}</div>`).join('')}${cells}</div>
+    <div class="cal-legend"><span><i class="lg lvl1"></i>1–2</span><span><i class="lg lvl2"></i>3–4</span><span><i class="lg lvl3"></i>5+</span><span><i class="dl static"></i>Frist</span></div>
+  </div>
+  <div class="card agenda">
+    <div class="card-h"><div><div class="label">${sel === t ? 'Heute' : sel === addDays(t, 1) ? 'Morgen' : sel === addDays(t, -1) ? 'Gestern' : 'Ausgewählt'}</div>
+      <div class="agenda-title">${WD_LONG[isoWd(sel) - 1]}, ${sd.getDate()}. ${MONTHS[sd.getMonth()]}</div></div>
+      <button class="round-btn" data-act="add-day" data-day="${sel}" aria-label="Hinzufügen">+</button></div>
+    ${selItems.length || selDl.length
+      ? `<div class="muted small" style="margin:-4px 2px 10px">${selItems.length} Eintr${selItems.length === 1 ? 'ag' : 'äge'} · ${selOpen} offen${selDl.length ? ` · ${selDl.length} Frist${selDl.length === 1 ? '' : 'en'}` : ''}</div>
+         <div class="list flat">${selItems.map(x => itemRow(x, sel)).join('')}${selDl.map(x => itemRow(taskItem(x), '')).join('')}</div>`
+      : `<div class="empty small-empty">Frei 🌿<br><button class="link" data-act="add-day" data-day="${sel}">Etwas planen ›</button></div>`}
+  </div>`;
+}
+function renderWeekBody() {
   const t = today();
   const start = addDays(mondayOf(t), ui.weekOffset * 7), end = addDays(start, 6);
   const sd = parseKey(start), ed = parseKey(end);
   const range = sd.getMonth() === ed.getMonth()
     ? `${sd.getDate()}.–${ed.getDate()}. ${MONTHS[ed.getMonth()]}`
     : `${sd.getDate()}. ${MONTHS_SHORT[sd.getMonth()]} – ${ed.getDate()}. ${MONTHS_SHORT[ed.getMonth()]}`;
-  let h = `<header class="top"><div><div class="eyebrow">Überblick</div><h1>Woche</h1></div>
-    ${ui.weekOffset ? '<button class="pill-btn" data-act="week-today">Diese Woche</button>' : ''}</header>
-    <div class="weeknav"><button class="navbtn" data-act="week-prev" aria-label="Vorherige Woche">‹</button>
+  let h = `<div class="weeknav"><button class="navbtn" data-act="week-prev" aria-label="Vorherige Woche">‹</button>
     <div class="wk">KW ${isoWeek(start)}<small>${range}</small></div>
     <button class="navbtn" data-act="week-next" aria-label="Nächste Woche">›</button></div>
     <div class="drag-hint">Aufgabe gedrückt halten und auf einen anderen Tag ziehen</div>`;
@@ -375,6 +505,7 @@ function renderWeek() {
     const label = k === t ? 'Heute' : k === addDays(t, 1) ? 'Morgen' : WD_LONG[i];
     h += `<section class="day ${k === t ? 'is-today' : ''} ${k < t ? 'past' : ''}" data-day="${k}">
       <div class="day-h"><span>${label}<small>${d.getDate()}. ${MONTHS_SHORT[d.getMonth()]}</small></span>
+      <span class="day-count">${items.length ? items.length : ''}</span>
       <button class="add-day" data-act="add-day" data-day="${k}" aria-label="Aufgabe hinzufügen">+</button></div>
       <div class="list">${items.map(x => itemRow(x, k)).join('')}${dls.map(x => itemRow(taskItem(x), '')).join('')}</div></section>`;
   }
@@ -440,7 +571,6 @@ function renderMore() {
 
   <h2 class="sec">Tagesablauf</h2>
   <div class="group">
-    <div class="row"><span>Morgenübersicht</span>${sw('morning', S.settings.morning, 'data-set="morning"')}</div>
     <div class="row"><span>Abendrückblick ab</span><input type="time" value="${S.settings.reviewTime}" data-set="reviewTime"></div>
     <div class="row"><button class="btn-text" data-act="review">Abendrückblick jetzt starten</button></div>
   </div>
@@ -1140,7 +1270,7 @@ let drag = null;
 function setupDrag() {
   const view = $('#view');
   view.addEventListener('pointerdown', e => {
-    if (ui.tab !== 'week' || e.button > 0) return;
+    if (ui.tab !== 'calendar' || ui.calMode !== 'week' || e.button > 0) return;
     const it = e.target.closest('.item[data-kind="task"]');
     if (!it || e.target.closest('.check')) return;
     drag = { it, sx: e.clientX, sy: e.clientY, x: e.clientX, y: e.clientY, id: it.dataset.id, active: false };
@@ -1214,7 +1344,11 @@ function setTab(tab) {
   render(); scrollTo(0, 0);
 }
 $('#tabbar').addEventListener('click', e => { const b = e.target.closest('button[data-tab]'); if (b) setTab(b.dataset.tab); });
-$('#fab').addEventListener('click', () => { if (ui.tab === 'routines') openRoutineEditor(null); else openQuickAdd(); });
+$('#fab').addEventListener('click', () => {
+  if (ui.tab === 'routines') openRoutineEditor(null);
+  else if (ui.tab === 'calendar' && ui.calMode === 'month') openQuickAdd(ui.selDay === today() ? undefined : ui.selDay);
+  else openQuickAdd();
+});
 
 $('#view').addEventListener('click', e => {
   if (ui.suppressClick) return;
@@ -1226,12 +1360,35 @@ $('#view').addEventListener('click', e => {
     case 'open': if (item) openItem(item); break;
     case 'toggle-done': ui.showDone = !ui.showDone; render(); break;
     case 'hide-install': S.meta.installHidden = true; commit(); break;
-    case 'dismiss-morning': S.meta.morningDismissed = today(); commit(); break;
     case 'dismiss-review': S.meta.reviewDismissed = today(); commit(); break;
     case 'dismiss-backup': S.meta.backupNag = today(); commit(); break;
     case 'review': openReview(); break;
     case 'backup': exportBackup(); break;
     case 'restore': importBackup(); break;
+    case 'quick': openQuickAdd(); break;
+    case 'noop': break;
+    case 'calmode': ui.calMode = a.dataset.v; render(); break;
+    case 'cal-today': ui.monthOffset = 0; ui.weekOffset = 0; ui.selDay = today(); render(); break;
+    case 'month-prev': case 'month-next': {
+      ui.monthOffset += act === 'month-next' ? 1 : -1;
+      ui.selDay = ui.monthOffset === 0 ? today() : key(monthStart(ui.monthOffset));
+      render(); break;
+    }
+    case 'selday': ui.selDay = a.dataset.day; render(); break;
+    case 'goto-day': {
+      const k = a.dataset.day, d = parseKey(k), n = parseKey(today());
+      ui.monthOffset = (d.getFullYear() - n.getFullYear()) * 12 + d.getMonth() - n.getMonth();
+      ui.selDay = k; ui.calMode = 'month'; setTab('calendar'); break;
+    }
+    case 'open-task': { const t = S.tasks.find(x => x.id === a.dataset.id); if (t) openTaskEditor(t); break; }
+    case 'plan-today': {
+      const t = S.tasks.find(x => x.id === a.dataset.id); if (!t) break;
+      snapshot(); t.date = today(); t.carried = 0; commit(); toast(`„${t.title}“ ist jetzt für heute geplant`, true); break;
+    }
+    case 'qadd': {
+      snapshot(); S.tasks.push(newTask({ title: a.dataset.v })); commit();
+      toast(`„${a.dataset.v}“ für heute hinzugefügt`, true); break;
+    }
     case 'week-prev': ui.weekOffset--; render(); break;
     case 'week-next': ui.weekOffset++; render(); break;
     case 'week-today': ui.weekOffset = 0; render(); break;
@@ -1263,7 +1420,6 @@ $('#view').addEventListener('change', e => {
   const t = e.target, k = t.dataset.set;
   if (!k) return;
   switch (k) {
-    case 'morning': S.settings.morning = t.checked; break;
     case 'reviewTime': S.settings.reviewTime = t.value || '19:00'; break;
     case 'reminderMin': S.settings.reminderMin = +t.value; break;
     case 'notify': setNotify(t.checked); return;

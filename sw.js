@@ -1,5 +1,5 @@
 // Service Worker: macht die App offline-fähig.
-const CACHE = 'tagesplan-v1';
+const CACHE = 'tagesplan-v2';
 const ASSETS = [
   './',
   './index.html',
