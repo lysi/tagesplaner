@@ -1057,7 +1057,7 @@ function importBackup() {
 
 // ---------------------------------------------------------------- Mitteilungen
 function notify(title, body) {
-  const opts = { body, icon: 'icons/icon-192.png', badge: 'icons/icon-192.png', tag: title };
+  const opts = { body, icon: 'icon-192.png', badge: 'icon-192.png', tag: title };
   if (navigator.serviceWorker && navigator.serviceWorker.controller) {
     navigator.serviceWorker.ready.then(reg => reg.showNotification(title, opts)).catch(() => {});
   } else {
